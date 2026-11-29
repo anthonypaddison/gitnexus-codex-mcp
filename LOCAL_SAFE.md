@@ -135,8 +135,9 @@ extension. Provision it with the installer above before creating indexes.
 
 A disposable 0.16.1 database (storage version 40) opened read-only under
 0.21.0 without changing its bytes. Existing FTS indexes still need
-compatibility validation. Prefer building a new snapshot from the approved
-revision and validating it before activation. A write and checkpoint under
+compatibility validation. Before adopting 0.21.0, build a fresh snapshot
+from the approved revision beside the old one and validate its FTS queries
+before activation. A write and checkpoint under
 0.21.0 upgraded the test database to storage version 47, which 0.16.1
 refused to open.
 
