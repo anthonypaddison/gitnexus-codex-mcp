@@ -128,6 +128,23 @@ to the official extension service, native binding compatibility and which
 account runs Codex. The hardened MCP and manual refresh continue to use
 load-only mode.
 
+### Upgrade an existing index from LadybugDB 0.16.1
+
+This candidate pins LadybugDB 0.21.0 and uses its matching 0.21.0 FTS
+extension. Provision it with the installer above before creating indexes.
+
+A disposable 0.16.1 database (storage version 40) opened read-only under
+0.21.0 without changing its bytes. Existing FTS indexes still need
+compatibility validation. Prefer building a new snapshot from the approved
+revision and validating it before activation. A write and checkpoint under
+0.21.0 upgraded the test database to storage version 47, which 0.16.1
+refused to open.
+
+Keep the previous approved policy, complete snapshot and index, and the
+previous working runtime and extension cache together. To roll back, restore
+that policy and unmodified snapshot, then reopen the old runtime in a fresh
+connection. Confirm the restored indexed revision with a read-only query.
+
 ### Set up and query one approved context
 
 Choose a noncommercial repository you control and keep the snapshot and policy
