@@ -81,6 +81,9 @@ export default defineConfig({
           sequence: { groupOrder: 3 },
           include: ['test/**/*.test.ts'],
           exclude: [
+            // The hosted offline run executes these files in dedicated steps
+            // with native process inspection or loopback sockets available.
+            ...(process.env.GITNEXUS_INHERITED_SEPARATE_TESTS?.trim().split(/\s+/).filter(Boolean) ?? []),
             'test/integration/lbug-core-adapter.test.ts',
             'test/integration/lbug-vector-extension.test.ts',
             'test/integration/lbug-pool.test.ts',

@@ -165,21 +165,11 @@ jobs:
         timeout-minutes: 12
         working-directory: gitnexus
         run: |
-          # These two files already run as release-blocking focused tests with
-          # native sandbox and process inspection available.
-          exclusions=(
-            --exclude test/unit/context-refresh.test.ts
-            --exclude test/integration/mcp/hardened-server.test.ts
-          )
-          # HTTP fixtures require loopback sockets and exercise the unsupported
-          # Express/web surface. They run in the diagnostic step below.
-          read -ra http_tests <<< "$HTTP_TESTS"
-          for test_file in "${http_tests[@]}"; do
-            exclusions+=(--exclude "$test_file")
-          done
+          # Vitest applies these exclusions in the default project config.
+          # The focused and HTTP steps still run every one of these files.
+          export GITNEXUS_INHERITED_SEPARATE_TESTS="test/unit/context-refresh.test.ts test/integration/mcp/hardened-server.test.ts $HTTP_TESTS"
           /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
             node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
-            "${exclusions[@]}" \
             --reporter=verbose --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited.json" \
             2>&1 | tee "$ACCEPTANCE_ROOT/logs/inherited.txt"
       - name: Run unsupported HTTP and web diagnostics
