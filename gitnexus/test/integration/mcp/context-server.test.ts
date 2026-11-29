@@ -10,6 +10,7 @@ import { loadContextConfig, saveContextConfig, validateRepositoryRoot, type Cont
 
 const app = process.env.GITNEXUS_CONTEXT_TEST_APP;
 const acceptance = app ? it : it.skip;
+const hosted = process.env.GITNEXUS_HOSTED_ACCEPTANCE === '1';
 const tools = ['query', 'context', 'detect_changes', 'impact', 'route_map', 'tool_map', 'shape_check', 'api_impact'];
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 5000 }).trim();
@@ -92,7 +93,12 @@ acceptance('isolates independent real indexes and preserves the hardened launche
       const repo = root(folder);
       await fs.mkdir(repo, { recursive: true, mode: 0o700 });
       git(repo, 'init', '-q');
-      await fs.writeFile(path.join(repo, file), 'export function ContextNeedle() { return 42; }\n');
+      const caller = folder === 'left' ? 'LeftFixtureCaller' : 'RightFixtureCaller';
+      await fs.writeFile(path.join(repo, file), [
+        'export function ContextNeedle() { return 42; }',
+        'export function ' + caller + '() { return ContextNeedle(); }',
+        '',
+      ].join('\n'));
       git(repo, 'add', '.');
       git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture');
       if (folder === 'unapproved') continue;
@@ -171,6 +177,71 @@ acceptance('isolates independent real indexes and preserves the hardened launche
       }
     }
 
+    if (hosted) {
+      const workload = (['left', 'right'] as const).flatMap((repository) => [
+        { name: 'query', args: { repository, query: 'ContextNeedle' } },
+        { name: 'context', args: { repository, name: 'ContextNeedle' } },
+        { name: 'impact', args: { repository, target: 'ContextNeedle', direction: 'upstream' } },
+        { name: 'impact', args: { repository, target: repository === 'left' ? 'LeftFixtureCaller' : 'RightFixtureCaller', direction: 'downstream' } },
+      ]);
+      const times: number[] = [];
+      const rssKiB: number[] = [];
+      async function runCase(entry: (typeof workload)[number]) {
+        const start = performance.now();
+        const reply = await call(first.client, entry.name, entry.args);
+        const elapsed = performance.now() - start;
+        expect(reply.error).not.toBe(true);
+        const data = JSON.parse(reply.text.split('\n\n---')[0]);
+        expect(data.context).toBe('both');
+        expect(data.repositories).toHaveLength(1);
+        const row = data.repositories[0];
+        const isLeft = entry.args.repository === 'left';
+        expect(row.repository).toBe(entry.args.repository);
+        expect(row.indexedRevision).toBe(isLeft ? leftHead : indexedRight);
+        expect(row.state).toBe('ready');
+        expect(row.result?.warning).toBeUndefined();
+        const serialized = JSON.stringify(row.result);
+        expect(serialized).toContain(isLeft ? 'left.ts' : 'right.ts');
+        expect(serialized).not.toContain(isLeft ? 'right.ts' : 'left.ts');
+        const caller = isLeft ? 'LeftFixtureCaller' : 'RightFixtureCaller';
+        if (entry.name === 'query') {
+          expect(serialized).toContain('ContextNeedle');
+        } else if (entry.name === 'context') {
+          expect(row.result.incoming.calls.some((item: { name: string }) => item.name === caller)).toBe(true);
+        } else {
+          expect(row.result.byDepth['1'].some((item: { name: string }) =>
+            item.name === ('direction' in entry.args && entry.args.direction === 'downstream' ? 'ContextNeedle' : caller),
+          )).toBe(true);
+        }
+        return elapsed;
+      }
+      function sampleResources() {
+        const pid = String(first.server);
+        rssKiB.push(Number(execFileSync('ps', ['-o', 'rss=', '-p', pid], { encoding: 'utf8' }).trim()));
+        const files = execFileSync('/usr/sbin/lsof', ['-nP', '-p', pid, '-Ffn'], { encoding: 'utf8' });
+        expect(files).not.toContain('/.gitnexus/lbug');
+        for (const owner of [first.launcherPid, first.server]) {
+          const network = spawnSync('/usr/sbin/lsof', ['-nP', '-a', '-p', String(owner), '-i'], { encoding: 'utf8' });
+          expect(network.status).toBe(1);
+          expect(network.stderr).toBe('');
+        }
+      }
+      for (const item of workload) await runCase(item);
+      sampleResources();
+      for (let i = 0; i < 200; i++) {
+        times.push(await runCase(workload[i % workload.length]));
+        if ((i + 1) % 20 === 0) sampleResources();
+      }
+      const sorted = [...times].sort((a, b) => a - b);
+      const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+      console.log('Mixed MCP workload:', JSON.stringify({
+        calls: sorted.length, medianMs: sorted[sorted.length / 2], p95Ms: p95,
+        maxMs: sorted.at(-1), warmupAndEvery20CallsRSSKiB: rssKiB,
+      }));
+      expect(p95).toBeLessThan(1000);
+      expect(await Promise.all(['left', 'right'].map((repo) => snapshot(root(repo))))).toEqual(before);
+    }
+
     for (const args of [
       { context: 'one' }, { repository: 'unapproved' }, { repository: '../unapproved' },
       { repo: root('unapproved') }, { worktree: root('unapproved') }, { liveRoot: root('unapproved') }, { limit: '5' },
@@ -212,6 +283,16 @@ acceptance('isolates independent real indexes and preserves the hardened launche
       const registry = path.join(analysisEnv.GITNEXUS_HOME, 'registry.json');
       const registryBefore = await fs.readFile(registry);
       const policyBefore = await fs.readFile(policy);
+      if (hosted) {
+        const rejected = spawnSync(process.execPath, [cli, 'contexts', '--config', policy, 'refresh', 'right', '--expect-head', indexedRight], {
+          env: analysisEnv, timeout: 10_000, encoding: 'utf8',
+        });
+        expect(rejected.error).toBeUndefined();
+        expect(rejected.status).not.toBe(0);
+        expect(rejected.stderr + rejected.stdout).toMatch(/HEAD|revision/i);
+        expect(await fs.readFile(policy)).toEqual(policyBefore);
+        expect(await snapshot(root('right'))).toEqual(before[1]);
+      }
       const startRefresh = performance.now();
       execFileSync(process.execPath, [cli, 'contexts', '--config', policy, 'refresh', 'right', '--expect-head', liveHead], {
         env: analysisEnv, timeout: 30_000, stdio: 'pipe',
@@ -250,6 +331,26 @@ acceptance('isolates independent real indexes and preserves the hardened launche
       expect(current.freshness).toEqual({ status: 'current', liveHead });
       expect(JSON.stringify(current.result)).toContain('RefreshedNeedle');
       await close(fresh);
+      if (hosted) {
+        expect(await snapshot(root('right'))).toEqual(before[1]);
+        const restoredPolicy = path.join(temp, 'restored-contexts.yaml');
+        await fs.copyFile(backup, restoredPolicy);
+        expect(await fs.readFile(restoredPolicy)).toEqual(policyBefore);
+        expect((await fs.stat(restoredPolicy)).mode & 0o777).toBe(0o600);
+        await fs.rename(restoredPolicy, policy);
+        const restoredConnection = await connect(env);
+        const restored = await call(restoredConnection.client, 'query', { repository: 'right', query: 'ContextNeedle' });
+        expect(restored.error).not.toBe(true);
+        const [original] = JSON.parse(restored.text.split('\n\n---')[0]).repositories;
+        expect(original.repository).toBe('right');
+        expect(original.state).toBe('ready');
+        expect(original.indexedRevision).toBe(indexedRight);
+        expect(original.freshness).toEqual({ status: 'behind', liveHead, commitsBehind: 1 });
+        expect(JSON.stringify(original.result)).toContain('ContextNeedle');
+        expect(JSON.stringify(original.result)).not.toContain('RefreshedNeedle');
+        await close(restoredConnection);
+        console.log('Snapshot rollback:', JSON.stringify({ refreshed: liveHead, restored: indexedRight, previousIndexUnchanged: true }));
+      }
       const storage = (await fs.stat(path.join(candidate, '.gitnexus', 'lbug'))).size;
       console.log(`Synthetic refresh: ${refreshMilliseconds} ms, ${storage} byte graph, previous graph retained`);
     }
@@ -296,4 +397,4 @@ acceptance('isolates independent real indexes and preserves the hardened launche
     await Promise.allSettled([...active].map((client) => client.close()));
     await fs.rm(temp, { recursive: true, force: true });
   }
-}, 120_000);
+}, hosted ? 240_000 : 120_000);

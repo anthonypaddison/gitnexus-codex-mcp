@@ -1,0 +1,198 @@
+name: Source MCP release acceptance
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'ap-mcp-release-acceptance')
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      HTTP_TESTS: >-
+        test/integration/api-query.test.ts
+        test/integration/server-http-startup.test.ts
+        test/unit/rate-limit.test.ts
+        test/unit/server-cors-stack.test.ts
+        test/unit/web-ui-serving.test.ts
+      GITNEXUS_BUILD_CLI_ONLY: '1'
+      GITNEXUS_LBUG_EXTENSION_INSTALL: load-only
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.TEST_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+          architecture: arm64
+          package-manager-cache: false
+      - name: Verify arm64, candidate and empty caches
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(node -p 'process.platform + ":" + process.arch')" = darwin:arm64
+          test "$(git rev-parse HEAD)" = "$TEST_SHA"
+          test -z "$(git status --porcelain)"
+          printf 'Runtime and test source: %s\n' "$TEST_SHA"
+          sw_vers
+          uname -m
+          node --version
+          xcode-select -p
+          xcrun --find git
+          root="$(mktemp -d "$RUNNER_TEMP/gitnexus-acceptance.XXXXXX")"
+          root="$(cd "$root" && pwd -P)"
+          mkdir -m 700 "$root/home" "$root/npm-cache" "$root/logs"
+          test -z "$(ls -A "$root/home")"
+          test -z "$(ls -A "$root/npm-cache")"
+          test ! -e gitnexus/node_modules
+          test ! -e gitnexus-shared/node_modules
+          {
+            echo "HOME=$root/home"
+            echo "npm_config_cache=$root/npm-cache"
+            echo "GITNEXUS_HOME=$root/registry"
+            echo "ACCEPTANCE_ROOT=$root"
+          } >> "$GITHUB_ENV"
+          shasum -a 256 gitnexus/package-lock.json gitnexus-shared/package-lock.json | tee "$root/logs/lockfiles.txt"
+      - name: Install locked dependencies and build native CLI
+        id: build
+        run: |
+          npm ci --prefix gitnexus-shared --ignore-scripts --no-audit --no-fund
+          npm ci --prefix gitnexus --ignore-scripts --no-audit --no-fund
+          cp gitnexus/node_modules/@ladybugdb/core-darwin-arm64/lbugjs.node \
+            gitnexus/node_modules/@ladybugdb/core/lbugjs.node
+          node_prefix="$(dirname "$(dirname "$(node -p 'process.execPath')")")"
+          test -f "$node_prefix/include/node/node.h"
+          sandbox='(version 1)(allow default)(deny network*)'
+          (cd gitnexus/node_modules/tree-sitter-kotlin &&
+            /usr/bin/sandbox-exec -p "$sandbox" node ../node-gyp/bin/node-gyp.js rebuild --nodedir="$node_prefix")
+          /usr/bin/sandbox-exec -p "$sandbox" npm run build --prefix gitnexus
+          node gitnexus/node_modules/typescript/bin/tsc --noEmit -p gitnexus/tsconfig.json
+          (cd gitnexus && node --input-type=commonjs <<'JS'
+          const assert = require('node:assert/strict');
+          const lock = require('./package-lock.json').packages;
+          for (const name of ['@ladybugdb/core', '@ladybugdb/core-darwin-arm64', '@modelcontextprotocol/sdk', 'tree-sitter', 'tree-sitter-kotlin']) {
+            const version = require('./node_modules/' + name + '/package.json').version;
+            assert.equal(version, lock['node_modules/' + name].version);
+            console.log(name, version);
+          }
+          console.log('Native LadybugDB engine', require('@ladybugdb/core').VERSION);
+          const parser = new (require('tree-sitter'))();
+          parser.setLanguage(require('tree-sitter-kotlin'));
+          assert.equal(parser.parse('fun answer() = 42').rootNode.hasError, false);
+          JS
+          ) | tee "$ACCEPTANCE_ROOT/logs/native-versions.txt"
+      - name: Verify actionable missing FTS failure offline
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          test ! -e "$HOME/.lbdb"
+          fixture="$ACCEPTANCE_ROOT/no-fts"
+          mkdir -m 700 "$fixture"
+          git -C "$fixture" init -q
+          printf 'export function MissingFtsNeedle() { return 42; }\n' > "$fixture/fts.ts"
+          git -C "$fixture" add fts.ts
+          git -C "$fixture" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+          log="$ACCEPTANCE_ROOT/logs/missing-fts.txt"
+          if /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+              node gitnexus/dist/cli/index.js analyze --index-only "$fixture" >"$log" 2>&1; then
+            cat "$log"
+            echo 'Indexing unexpectedly succeeded without FTS' >&2
+            exit 1
+          fi
+          cat "$log"
+          grep -F 'FTS extension unavailable' "$log"
+          grep -F 'ensure the LadybugDB FTS extension is installed and loadable' "$log"
+          test -z "$(find "$HOME" -name '*.lbug_extension' -print -quit)"
+      - name: Provision official FTS
+        id: fts
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 3
+        run: |
+          test -z "$(find "$HOME" -name '*.lbug_extension' -print -quit)"
+          node gitnexus/scripts/install-duckdb-extension.mjs fts 268435456 2>&1 | tee "$ACCEPTANCE_ROOT/logs/fts-install.txt"
+          find "$HOME" -type f -name libfts.lbug_extension -exec file {} \; -exec shasum -a 256 {} \; \
+            | tee "$ACCEPTANCE_ROOT/logs/fts-binary.txt"
+          test -s "$ACCEPTANCE_ROOT/logs/fts-binary.txt"
+      - name: Run mixed MCP, FTS, refresh and rollback acceptance
+        if: ${{ !cancelled() && steps.fts.outcome == 'success' }}
+        working-directory: gitnexus
+        env:
+          GITNEXUS_HOSTED_ACCEPTANCE: '1'
+        run: |
+          export GITNEXUS_CONTEXT_TEST_APP="$PWD"
+          node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=1 \
+            test/integration/mcp/context-server.test.ts \
+            test/integration/local-safe-fts-indexing.test.ts 2>&1 | tee "$ACCEPTANCE_ROOT/logs/mixed-mcp.txt"
+      - name: Run focused MCP regressions
+        if: ${{ !cancelled() && steps.fts.outcome == 'success' }}
+        working-directory: gitnexus
+        run: |
+          # Refresh applies its own sandbox. An outer sandbox denies that operation
+          # and blocks the launcher test's process inspection.
+          node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+            test/unit/context-refresh.test.ts \
+            test/unit/context-live-freshness.test.ts \
+            test/unit/contexts-config.test.ts \
+            test/unit/hardened-mcp.test.ts \
+            test/unit/hardened-local-backend.test.ts \
+            test/unit/staleness.test.ts \
+            test/unit/lbug-checkpoint.test.ts \
+            test/unit/lbug-checkpoint-lifecycle.test.ts \
+            test/integration/mcp/hardened-server.test.ts 2>&1 | tee "$ACCEPTANCE_ROOT/logs/focused-mcp.txt"
+      - name: Audit locked production dependencies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: gitnexus
+        run: |
+          report="$ACCEPTANCE_ROOT/logs/npm-production-audit.json"
+          result=0
+          npm audit --package-lock-only --omit=dev --ignore-scripts --audit-level=high --json >"$report" || result=$?
+          node -e 'const report = require(process.argv[1]); console.log(report.metadata.vulnerabilities)' "$report"
+          exit "$result"
+      - name: Run inherited tests offline
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 12
+        working-directory: gitnexus
+        run: |
+          # Vitest applies these exclusions in the default project config.
+          # The focused and HTTP steps still run every one of these files.
+          export GITNEXUS_INHERITED_SEPARATE_TESTS="test/unit/context-refresh.test.ts test/integration/mcp/hardened-server.test.ts $HTTP_TESTS"
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+            node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+            --reporter=verbose --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited.json" \
+            2>&1 | tee "$ACCEPTANCE_ROOT/logs/inherited.txt"
+      - name: Run unsupported HTTP and web diagnostics
+        id: http_diagnostics
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: gitnexus
+        run: |
+          read -ra http_tests <<< "$HTTP_TESTS"
+          node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+            "${http_tests[@]}" \
+            --reporter=verbose --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited-http.json" \
+            2>&1 | tee "$ACCEPTANCE_ROOT/logs/inherited-http.txt"
+      - name: Report HTTP diagnostic outcome
+        if: ${{ !cancelled() && steps.http_diagnostics.outcome != 'skipped' }}
+        env:
+          HTTP_OUTCOME: ${{ steps.http_diagnostics.outcome }}
+        run: |
+          printf 'Unsupported HTTP/web diagnostic result: **%s**. See inherited-http logs.\n' "$HTTP_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && env.ACCEPTANCE_ROOT != '' }}
+        with:
+          name: gitnexus-macos-release-acceptance
+          path: ${{ env.ACCEPTANCE_ROOT }}/logs
+          if-no-files-found: error

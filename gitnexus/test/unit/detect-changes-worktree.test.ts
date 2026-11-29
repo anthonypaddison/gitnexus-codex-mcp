@@ -53,12 +53,10 @@ describe('detect_changes worktree support — structural', () => {
     expect(backendSrc).toMatch(/cwd:\s*diffCwd/);
   });
 
-  it('defaults diffCwd via resolveWorktreeCwd (falls back to repo.repoPath internally)', () => {
-    // diffCwd is now initialised directly from resolveWorktreeCwd, which
-    // returns repo.repoPath when no linked worktree is detected. The old
-    // dead `let diffCwd = repo.repoPath` was removed to fix CodeQL
-    // "useless assignment to local variable".
-    expect(backendSrc).toMatch(/let diffCwd\s*=\s*resolveWorktreeCwd\(/);
+  it('uses the pinned root in read-only mode and auto-detects only for the general backend', () => {
+    expect(backendSrc).toMatch(
+      /let diffCwd\s*=\s*this\.strictReadOnly\s*\?\s*repo\.repoPath\s*:\s*resolveWorktreeCwd\(/,
+    );
   });
 
   it('rejects relative paths with an absolute-path error', () => {

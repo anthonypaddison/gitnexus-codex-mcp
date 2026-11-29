@@ -26,6 +26,30 @@ the gate open.
 | Removal and rollback | Disconnect, remove or disable only the test project entry, and verify both the context policy and snapshots survive. Restore the previous approved snapshot from backup and prove a fresh query resolves the original revision. | Project registration removal and local file preservation passed. Successful refresh rollback remains open. |
 | Supply chain and reproducibility | Green focused hosted CI, exact lockfile audit reviewed (no unresolved high/critical vulnerabilities affecting the supported path), recorded FTS provenance, and repeatable source archive with SHA256 and PolyForm Noncommercial 1.0.0 upstream notice. | Hosted Apple silicon CI passed for the merged source tree's parent. npm advisory service was unreachable from the audit shell. Licence and required upstream notice are present in the exact public archive. |
 
+## Hosted inherited-suite disposition
+
+The [original 0.21.0 hosted artifact](https://github.com/anthonypaddison/gitnexus-codex-mcp/actions/runs/46286621871/artifacts/15320737614)
+records 9,372 passes, 32 failures and 177 pending or skipped cases at the
+12-minute ceiling. The [0.16.1 provisioning failure](https://github.com/anthonypaddison/gitnexus-codex-mcp/actions/runs/46281233889)
+remains the historical record of the retired extension.
+
+- Nine refresh cases failed under the outer sandbox because they apply their
+  own sandbox. One launcher case could not inspect child processes there.
+  Both files remain release-blocking in the focused step, where all 75 tests
+  passed on the pinned 0.21.0 candidate.
+- Twelve failures came from loopback HTTP fixtures for server startup, rate
+  limiting, CORS and web serving. The API-query setup also failed to bind.
+  These Express/web paths are outside the supported eight-tool stdio contract.
+  The five files run as separate diagnostics with visible logs and outcome.
+- Nine WAL recovery tests mocked away `readQueryRows` and one worktree
+  assertion predated the pinned-root branch. Both failures reproduced on
+  0.16.1. The fixtures now preserve the real result handling and assert pinned
+  roots in read-only mode. These tests remain in the blocking offline suite.
+
+The release workflow builds and tests the actual PR head and resulting main
+commit. Hosted results do not substitute for clean-account Desktop
+installation, query, or removal.
+
 ## Pull request and publication
 
 1. After push approval, push `ap/stable-v1-readiness` and open a PR against
