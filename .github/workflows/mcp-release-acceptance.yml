@@ -132,12 +132,13 @@ jobs:
           node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=1 \
             test/integration/mcp/context-server.test.ts \
             test/integration/local-safe-fts-indexing.test.ts 2>&1 | tee "$ACCEPTANCE_ROOT/logs/mixed-mcp.txt"
-      - name: Run focused MCP regressions offline
+      - name: Run focused MCP regressions
         if: ${{ !cancelled() && steps.fts.outcome == 'success' }}
         working-directory: gitnexus
         run: |
-          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
-            node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+          # Refresh applies its own sandbox. An outer sandbox denies that operation
+          # and blocks the launcher test's process inspection.
+          node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
             test/unit/context-refresh.test.ts \
             test/unit/context-live-freshness.test.ts \
             test/unit/contexts-config.test.ts \
