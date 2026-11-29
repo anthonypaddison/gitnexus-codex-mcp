@@ -16,7 +16,7 @@ jobs:
       run:
         shell: bash
     env:
-      CANDIDATE: 4564b8cd94ffe3d5b9a1e6a504600ecebbe45b86
+      CANDIDATE: f077cb840c0ed17ad27e7d24eca80fa50db71648
       GITNEXUS_BUILD_CLI_ONLY: '1'
       GITNEXUS_LBUG_EXTENSION_INSTALL: load-only
     steps:
@@ -33,10 +33,17 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           test "$(node -p 'process.platform + ":" + process.arch')" = darwin:arm64
+          harness="$(git rev-parse HEAD)"
+          workload="gitnexus/test/integration/mcp/context-server.test.ts"
+          fixture="$(mktemp "$RUNNER_TEMP/gitnexus-workload.XXXXXX")"
+          cp "$workload" "$fixture"
           git fetch --no-tags --depth=1 origin "$CANDIDATE"
+          git checkout --detach "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          cp "$fixture" "$workload"
           git diff --exit-code "$CANDIDATE" -- gitnexus gitnexus-shared LICENSE \
             ':(exclude)gitnexus/test/integration/mcp/context-server.test.ts'
-          printf 'Harness: %s\nRuntime candidate: %s\n' "$(git rev-parse HEAD)" "$CANDIDATE"
+          printf 'Harness: %s\nRuntime candidate: %s\n' "$harness" "$CANDIDATE"
           sw_vers
           uname -m
           node --version
@@ -125,6 +132,30 @@ jobs:
           node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=1 \
             test/integration/mcp/context-server.test.ts \
             test/integration/local-safe-fts-indexing.test.ts 2>&1 | tee "$ACCEPTANCE_ROOT/logs/mixed-mcp.txt"
+      - name: Run focused MCP regressions offline
+        if: ${{ !cancelled() && steps.fts.outcome == 'success' }}
+        working-directory: gitnexus
+        run: |
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+            node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+            test/unit/context-refresh.test.ts \
+            test/unit/context-live-freshness.test.ts \
+            test/unit/contexts-config.test.ts \
+            test/unit/hardened-mcp.test.ts \
+            test/unit/hardened-local-backend.test.ts \
+            test/unit/staleness.test.ts \
+            test/unit/lbug-checkpoint.test.ts \
+            test/unit/lbug-checkpoint-lifecycle.test.ts \
+            test/integration/mcp/hardened-server.test.ts 2>&1 | tee "$ACCEPTANCE_ROOT/logs/focused-mcp.txt"
+      - name: Audit locked production dependencies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: gitnexus
+        run: |
+          report="$ACCEPTANCE_ROOT/logs/npm-production-audit.json"
+          result=0
+          npm audit --package-lock-only --omit=dev --ignore-scripts --audit-level=high --json >"$report" || result=$?
+          node -e 'const report = require(process.argv[1]); console.log(report.metadata.vulnerabilities)' "$report"
+          exit "$result"
       - name: Collect inherited suite results offline
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 12
@@ -132,7 +163,7 @@ jobs:
         run: |
           /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
             node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
-            --reporter=dot --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited.json" \
+            --reporter=verbose --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited.json" \
             2>&1 | tee "$ACCEPTANCE_ROOT/logs/inherited.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() && env.ACCEPTANCE_ROOT != '' }}
