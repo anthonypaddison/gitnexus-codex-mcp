@@ -3,26 +3,37 @@ name: Source MCP release acceptance
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
   acceptance:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'ap-mcp-release-acceptance'
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'ap-mcp-release-acceptance')
     runs-on: macos-15
     timeout-minutes: 35
     defaults:
       run:
         shell: bash
     env:
-      CANDIDATE: f077cb840c0ed17ad27e7d24eca80fa50db71648
+      TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      HTTP_TESTS: >-
+        test/integration/api-query.test.ts
+        test/integration/server-http-startup.test.ts
+        test/unit/rate-limit.test.ts
+        test/unit/server-cors-stack.test.ts
+        test/unit/web-ui-serving.test.ts
       GITNEXUS_BUILD_CLI_ONLY: '1'
       GITNEXUS_LBUG_EXTENSION_INSTALL: load-only
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ env.TEST_SHA }}
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -33,17 +44,9 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           test "$(node -p 'process.platform + ":" + process.arch')" = darwin:arm64
-          harness="$(git rev-parse HEAD)"
-          workload="gitnexus/test/integration/mcp/context-server.test.ts"
-          fixture="$(mktemp "$RUNNER_TEMP/gitnexus-workload.XXXXXX")"
-          cp "$workload" "$fixture"
-          git fetch --no-tags --depth=1 origin "$CANDIDATE"
-          git checkout --detach "$CANDIDATE"
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          cp "$fixture" "$workload"
-          git diff --exit-code "$CANDIDATE" -- gitnexus gitnexus-shared LICENSE \
-            ':(exclude)gitnexus/test/integration/mcp/context-server.test.ts'
-          printf 'Harness: %s\nRuntime candidate: %s\n' "$harness" "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$TEST_SHA"
+          test -z "$(git status --porcelain)"
+          printf 'Runtime and test source: %s\n' "$TEST_SHA"
           sw_vers
           uname -m
           node --version
@@ -157,15 +160,46 @@ jobs:
           npm audit --package-lock-only --omit=dev --ignore-scripts --audit-level=high --json >"$report" || result=$?
           node -e 'const report = require(process.argv[1]); console.log(report.metadata.vulnerabilities)' "$report"
           exit "$result"
-      - name: Collect inherited suite results offline
+      - name: Run inherited tests offline
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 12
         working-directory: gitnexus
         run: |
+          # These two files already run as release-blocking focused tests with
+          # native sandbox and process inspection available.
+          exclusions=(
+            --exclude test/unit/context-refresh.test.ts
+            --exclude test/integration/mcp/hardened-server.test.ts
+          )
+          # HTTP fixtures require loopback sockets and exercise the unsupported
+          # Express/web surface. They run in the diagnostic step below.
+          read -ra http_tests <<< "$HTTP_TESTS"
+          for test_file in "${http_tests[@]}"; do
+            exclusions+=(--exclude "$test_file")
+          done
           /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
             node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+            "${exclusions[@]}" \
             --reporter=verbose --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited.json" \
             2>&1 | tee "$ACCEPTANCE_ROOT/logs/inherited.txt"
+      - name: Run unsupported HTTP and web diagnostics
+        id: http_diagnostics
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: gitnexus
+        run: |
+          read -ra http_tests <<< "$HTTP_TESTS"
+          node node_modules/vitest/vitest.mjs run --configLoader runner --no-cache --maxWorkers=2 \
+            "${http_tests[@]}" \
+            --reporter=verbose --reporter=json --outputFile="$ACCEPTANCE_ROOT/logs/inherited-http.json" \
+            2>&1 | tee "$ACCEPTANCE_ROOT/logs/inherited-http.txt"
+      - name: Report HTTP diagnostic outcome
+        if: ${{ !cancelled() && steps.http_diagnostics.outcome != 'skipped' }}
+        env:
+          HTTP_OUTCOME: ${{ steps.http_diagnostics.outcome }}
+        run: |
+          printf 'Unsupported HTTP/web diagnostic result: **%s**. See inherited-http logs.\n' "$HTTP_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() && env.ACCEPTANCE_ROOT != '' }}
         with:

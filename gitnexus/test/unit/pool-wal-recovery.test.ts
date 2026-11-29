@@ -29,7 +29,8 @@ vi.mock('@ladybugdb/core', () => ({
   },
 }));
 
-vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
+vi.mock('../../src/core/lbug/lbug-adapter.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/lbug/lbug-adapter.js')>()),
   loadFTSExtension: vi.fn().mockResolvedValue(true),
 }));
 
